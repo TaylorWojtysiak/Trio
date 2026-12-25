@@ -332,6 +332,7 @@ jobs:
         if: inputs.build_type == 'unsigned'
         run: |
           xcodebuild \
+            -workspace Trio.xcworkspace \
             -scheme Trio \
             -configuration Release \
             -destination 'generic/platform=iOS' \
