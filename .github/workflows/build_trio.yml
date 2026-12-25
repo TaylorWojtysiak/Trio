@@ -318,7 +318,15 @@ jobs:
           # any tracked file.
           echo 'SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) DEV_BRANCH_WARNING_DISABLED' >> ConfigOverride.xcconfig
           echo "::warning::Development branch warning disabled for this build."
-
+          
+      - name: Resolve Swift packages
+        run: |
+          xcodebuild \
+            -resolvePackageDependencies \
+            -workspace Trio.xcworkspace \
+            -scheme Trio \
+            -derivedDataPath "$RUNNER_TEMP/Trio-unsigned"
+    
       # Build an unsigned app bundle without Fastlane, Apple credentials, or Match.
       - name: Build unsigned app bundle
         if: inputs.build_type == 'unsigned'
