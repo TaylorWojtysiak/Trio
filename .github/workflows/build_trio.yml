@@ -337,6 +337,7 @@ jobs:
             -configuration Release \
             -destination 'generic/platform=iOS' \
             -derivedDataPath "$RUNNER_TEMP/Trio-unsigned" \
+            ENABLE_THREAD_SANITIZER=NO \
             DEVELOPER_TEAM=UNSIGNED \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
