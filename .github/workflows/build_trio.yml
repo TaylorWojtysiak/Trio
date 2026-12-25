@@ -4,8 +4,20 @@ on:
   # No schedule: GitHub disables scheduled build workflows in forks. Start by hand.
   # workflow_call and run_type "weekly" are kept for a future scheduled caller.
   workflow_dispatch:
+    inputs:
+      build_type:
+        description: "Build a signed TestFlight IPA or an unsigned app bundle"
+        type: choice
+        options:
+          - signed
+          - unsigned
+        default: signed
   workflow_call:
     inputs:
+      build_type:
+        description: "signed (TestFlight IPA) or unsigned (app bundle)"
+        type: string
+        default: signed
       run_type:
         description: "manual (always build) or weekly (build only if there are updates or a monthly build is due)"
         type: string
@@ -20,6 +32,7 @@ env:
 jobs:
   # use a single runner for these sequential steps
   check_status:
+    if: inputs.build_type != 'unsigned'
     runs-on: ubuntu-26.04
     name: Check status to decide whether to build
     permissions:
@@ -212,7 +225,8 @@ jobs:
     permissions:
       actions: write
     if: |
-      inputs.run_type == 'weekly' &&
+      inputs.build_type != 'unsigned' &&
+        inputs.run_type == 'weekly' &&
         !(vars.SCHEDULED_BUILD != 'false' && needs.check_status.outputs.IS_SECOND_IN_MONTH == 'true') &&
         !(vars.SCHEDULED_SYNC != 'false' && needs.check_status.outputs.NEW_COMMITS == 'true')
     steps:
@@ -243,10 +257,13 @@ jobs:
       FASTLANE_KEY: ${{ secrets.FASTLANE_KEY }}
       MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
     if:
-      | # weekly: only once a month or when new commits are found
-      inputs.run_type != 'weekly' ||
-        (vars.SCHEDULED_BUILD != 'false' && needs.check_status.outputs.IS_SECOND_IN_MONTH == 'true') ||
-        (vars.SCHEDULED_SYNC != 'false' && needs.check_status.outputs.NEW_COMMITS == 'true' )
+      | # unsigned builds bypass the secret-dependent status and sync job
+      !cancelled() &&
+        (inputs.build_type == 'unsigned' ||
+          (needs.check_status.result == 'success' &&
+            (inputs.run_type != 'weekly' ||
+              (vars.SCHEDULED_BUILD != 'false' && needs.check_status.outputs.IS_SECOND_IN_MONTH == 'true') ||
+              (vars.SCHEDULED_SYNC != 'false' && needs.check_status.outputs.NEW_COMMITS == 'true'))))
     steps:
       - name: Select Xcode version
         run: "sudo xcode-select --switch /Applications/Xcode_27.0.app/Contents/Developer"
@@ -254,7 +271,7 @@ jobs:
       - name: Checkout Repo for building
         uses: actions/checkout@v5
         with:
-          token: ${{ secrets.GH_PAT }}
+          token: ${{ secrets.GH_PAT || github.token }}
           submodules: recursive
           ref: ${{ env.TARGET_BRANCH }}
 
@@ -302,8 +319,28 @@ jobs:
           echo 'SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) DEV_BRANCH_WARNING_DISABLED' >> ConfigOverride.xcconfig
           echo "::warning::Development branch warning disabled for this build."
 
+      # Build an unsigned app bundle without Fastlane, Apple credentials, or Match.
+      - name: Build unsigned app bundle
+        if: inputs.build_type == 'unsigned'
+        run: |
+          xcodebuild \
+            -scheme Trio \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/Trio-unsigned" \
+            DEVELOPER_TEAM=UNSIGNED \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build
+          mkdir -p artifacts
+          ditto -c -k --sequesterRsrc --keepParent \
+            "$RUNNER_TEMP/Trio-unsigned/Build/Products/Release-iphoneos/Trio.app" \
+            artifacts/Trio-unsigned.app.zip
+          echo "Unsigned app bundle: \`artifacts/Trio-unsigned.app.zip\`. It must be signed before it can be installed on a device." >> "$GITHUB_STEP_SUMMARY"
+
       # Patch Fastlane Match to not print tables
       - name: Patch Match Tables
+        if: inputs.build_type != 'unsigned'
         run: |
           TABLE_PRINTER_PATH=$(ruby -e 'puts Gem::Specification.find_by_name("fastlane").gem_dir')/match/lib/match/table_printer.rb
           if [ -f "$TABLE_PRINTER_PATH" ]; then
@@ -315,14 +352,16 @@ jobs:
 
       # Install project dependencies
       - name: Install Project Dependencies
+        if: inputs.build_type != 'unsigned'
         run: bundle install
 
       # Sync the GitHub runner clock with the Windows time server (workaround as suggested in https://github.com/actions/runner/issues/2996)
       - name: Sync clock
+        if: inputs.build_type != 'unsigned'
         run: sudo sntp -sS time.windows.com
 
       - name: Nuke certificates (FORCE_NUKE_CERTS)
-        if: vars.FORCE_NUKE_CERTS == 'true'
+        if: inputs.build_type != 'unsigned' && vars.FORCE_NUKE_CERTS == 'true'
         run: |
           echo "::warning::‼️ Nuking of certificates was forced because the repository variable FORCE_NUKE_CERTS is set to 'true'."
           bundle exec fastlane nuke_certs
@@ -334,6 +373,7 @@ jobs:
       # Build signed Trio IPA file
       - name: Fastlane Build & Archive
         id: build
+        if: inputs.build_type != 'unsigned'
         continue-on-error: true
         run: bundle exec fastlane build_trio
 
@@ -341,7 +381,7 @@ jobs:
       # stage "compile": fix only an expired or missing certificate.
       - name: Check certificates after a failed build
         id: after_build
-        if: steps.build.outcome == 'failure'
+        if: inputs.build_type != 'unsigned' && steps.build.outcome == 'failure'
         env:
           ENABLE_NUKE_CERTS: ${{ vars.ENABLE_NUKE_CERTS }}
         run: |
@@ -400,15 +440,16 @@ jobs:
 
       - name: Build again after fixing certificates
         id: rebuild
-        if: steps.build.outcome == 'failure'
+        if: inputs.build_type != 'unsigned' && steps.build.outcome == 'failure'
         run: bundle exec fastlane build_trio
 
       # Upload to TestFlight
       - name: Fastlane upload to TestFlight
+        if: inputs.build_type != 'unsigned'
         run: bundle exec fastlane release
 
       # Upload Build artifacts
-      - name: Upload build log, IPA and Symbol artifacts
+      - name: Upload build artifacts
         if: always()
         uses: actions/upload-artifact@v6
         with:
